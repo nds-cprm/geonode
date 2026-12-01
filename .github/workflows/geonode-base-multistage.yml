@@ -13,7 +13,7 @@
 # the build, and again on the pushed image.
 #
 # Repository settings:
-#   vars.GEONODE_BASE_IMAGE   image name, e.g. docker.io/ndscprm/geonode-base
+#   vars.GEONODE_BASE_IMAGE   image name, e.g. docker.io/ndscprm/geonode-base (required to push)
 #   secrets.DOCKERHUB_USERNAME, secrets.DOCKERHUB_TOKEN   credentials of the registry of IMAGE (push only).
 #     On Docker Hub, the "Docker Hub description" job also updates the repository overview from
 #     docker/base/ubuntu/multi-stage/DOCKERHUB.md, which needs a personal access token with the
@@ -25,6 +25,12 @@
 name: GeoNode base images (multi-stage)
 
 on:
+  # TEMPORARY, to test the whole workflow before it reaches master: remove this push trigger and the
+  # TEMPORARY block of the setup job. A push builds every release and client and publishes them.
+  push:
+    branches: [geonode-base-multistage]
+    paths:
+      - ".github/workflows/geonode-base-multistage.yml"
   workflow_dispatch:
     inputs:
       ubuntu_releases:
@@ -70,11 +76,17 @@ jobs:
           IN_RELEASES: ${{ inputs.ubuntu_releases }}
           IN_PG: ${{ inputs.postgresql_versions }}
           IN_PUSH: ${{ inputs.push }}
+          IMAGE_VAR: ${{ vars.GEONODE_BASE_IMAGE }}
+          HAS_USERNAME: ${{ secrets.DOCKERHUB_USERNAME != '' }}
+          HAS_TOKEN: ${{ secrets.DOCKERHUB_TOKEN != '' }}
         run: |
           set -euo pipefail
 
           # Per-release settings (README.md, first table): extra build packages. A new release needs a line here and its directory with a requirements.txt.
           declare -A EXTRA=( [24]="libmemcached-dev" [26]="libopenblas-dev libcrypt-dev" )
+
+          # TEMPORARY (push trigger): a push leaves the inputs empty; run everything and publish
+          if [ "$GITHUB_EVENT_NAME" = push ]; then IN_PUSH=true; fi
 
           releases="${IN_RELEASES:-24 26}"
           pg_versions="${IN_PG:-15 16 17 18 19}"
@@ -103,6 +115,14 @@ jobs:
           done
 
           push=false; [ "$IN_PUSH" = true ] && push=true
+
+          # Publishing needs an explicit image name (never the default by accident) and the credentials;
+          # check them now rather than after the builds
+          if [ "$push" = true ]; then
+            [ -n "$IMAGE_VAR" ] || { echo "::error::push needs the repository variable GEONODE_BASE_IMAGE"; exit 1; }
+            [ "$HAS_USERNAME" = true ] && [ "$HAS_TOKEN" = true ] || \
+              { echo "::error::push needs the secrets DOCKERHUB_USERNAME and DOCKERHUB_TOKEN"; exit 1; }
+          fi
 
           {
             echo "build={\"include\":$build}"
