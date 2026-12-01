@@ -25,12 +25,6 @@
 name: GeoNode base images (multi-stage)
 
 on:
-  # TEMPORARY, to test the whole workflow before it reaches master: remove this push trigger and the
-  # TEMPORARY block of the setup job. A push builds every release and client and publishes them.
-  push:
-    branches: [geonode-base-multistage]
-    paths:
-      - ".github/workflows/geonode-base-multistage.yml"
   workflow_dispatch:
     inputs:
       ubuntu_releases:
@@ -84,9 +78,6 @@ jobs:
 
           # Per-release settings (README.md, first table): extra build packages. A new release needs a line here and its directory with a requirements.txt.
           declare -A EXTRA=( [24]="libmemcached-dev" [26]="libopenblas-dev libcrypt-dev" )
-
-          # TEMPORARY (push trigger): a push leaves the inputs empty; run everything and publish
-          if [ "$GITHUB_EVENT_NAME" = push ]; then IN_PUSH=true; fi
 
           releases="${IN_RELEASES:-24 26}"
           pg_versions="${IN_PG:-15 16 17 18 19}"
