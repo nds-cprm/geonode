@@ -1,0 +1,295 @@
+# Builds and publishes the multi-stage GeoNode base images (docker/base/ubuntu/multi-stage) as
+# linux/amd64 + linux/arm64 manifest lists, for every supported Ubuntu release and PostgreSQL client
+# version, both targets ("release" and "devel").
+#
+# Tags (IMAGE = vars.GEONODE_BASE_IMAGE, default docker.io/geonode/geonode-base):
+#   IMAGE:ubuntu-<release>.04-pg<NN>                  release
+#   IMAGE:ubuntu-<release>.04-pg<NN>-devel            devel
+#   IMAGE:ubuntu-<release>.04-pg<NN>-<YYYYMMDD>       release, immutable (date of the run)
+#   IMAGE:ubuntu-<release>.04-pg<NN>-devel-<YYYYMMDD> devel, immutable
+#
+# Each architecture builds natively on its own runner (no QEMU: 26.04 compiles numpy), pushes by digest,
+# and a merge job joins the two digests of each target under the tags. The smoke test runs at the end of
+# the build, and again on the pushed image.
+#
+# Repository settings:
+#   vars.GEONODE_BASE_IMAGE   image name, e.g. docker.io/ndscprm/geonode-base
+#   secrets.DOCKERHUB_USERNAME, secrets.DOCKERHUB_TOKEN   credentials of the registry of IMAGE (push only).
+#     On Docker Hub, the "Docker Hub description" job also updates the repository overview from
+#     docker/base/ubuntu/multi-stage/DOCKERHUB.md, which needs a personal access token with the
+#     "Read, Write, Delete" scope (an organization access token cannot do it).
+#
+# Manual trigger only (Actions > "GeoNode base images (multi-stage)" > Run workflow, or
+#   gh workflow run geonode-base-multistage.yml --ref <branch> -f postgresql_versions="15 18" -f push=false).
+
+name: GeoNode base images (multi-stage)
+
+on:
+  # TEMPORARY, to test the workflow before it reaches master: remove this push trigger and the TEMPORARY
+  # block of the setup job. A push builds Ubuntu 24 with PostgreSQL client 15 only, and pushes nothing.
+  push:
+    branches: [geonode-base-multistage]
+    paths:
+      - ".github/workflows/geonode-base-multistage.yml"
+  workflow_dispatch:
+    inputs:
+      ubuntu_releases:
+        description: "Ubuntu releases (directories of docker/base/ubuntu/multi-stage), separated by spaces"
+        type: string
+        default: "24 26"
+      postgresql_versions:
+        description: "PostgreSQL client major versions (15 or newer), separated by spaces"
+        type: string
+        default: "15 16 17 18 19"
+      push:
+        description: "Push the images to the registry (off: build and smoke test only)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: geonode-base-multistage-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  IMAGE: ${{ vars.GEONODE_BASE_IMAGE || 'docker.io/geonode/geonode-base' }}
+  CONTEXT: docker/base/ubuntu/multi-stage
+
+jobs:
+  setup:
+    name: Build matrix
+    runs-on: ubuntu-24.04
+    outputs:
+      build: ${{ steps.matrix.outputs.build }}
+      merge: ${{ steps.matrix.outputs.merge }}
+      push: ${{ steps.matrix.outputs.push }}
+      date: ${{ steps.matrix.outputs.date }}
+      registry: ${{ steps.matrix.outputs.registry }}
+      hub_repository: ${{ steps.matrix.outputs.hub_repository }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - id: matrix
+        env:
+          IN_RELEASES: ${{ inputs.ubuntu_releases }}
+          IN_PG: ${{ inputs.postgresql_versions }}
+          IN_PUSH: ${{ inputs.push }}
+        run: |
+          set -euo pipefail
+
+          # Per-release settings (README.md, first table): extra build packages. A new release needs a line here and its directory with a requirements.txt.
+          declare -A EXTRA=( [24]="libmemcached-dev" [26]="libopenblas-dev libcrypt-dev" )
+
+          # TEMPORARY (push trigger): a push leaves the inputs empty; test a single combination
+          if [ "$GITHUB_EVENT_NAME" = push ]; then IN_RELEASES=24; IN_PG=15; IN_PUSH=false; fi
+
+          releases="${IN_RELEASES:-24 26}"
+          pg_versions="${IN_PG:-15 16 17 18 19}"
+
+          for r in $releases; do
+            if [ -z "${EXTRA[$r]+x}" ] || [ ! -f "$CONTEXT/$r/requirements.txt" ]; then
+              echo "::error::unknown Ubuntu release '$r' (known: ${!EXTRA[*]})"; exit 1
+            fi
+          done
+          for v in $pg_versions; do
+            if ! [[ "$v" =~ ^[0-9]+$ ]] || [ "$v" -lt 15 ]; then
+              echo "::error::invalid PostgreSQL client version '$v' (15 or newer)"; exit 1
+            fi
+          done
+
+          build='[]'; merge='[]'
+          for r in $releases; do
+            for v in $pg_versions; do
+              merge="$(jq -c --arg r "$r" --arg v "$v" '. + [{ubuntu: $r, pg: $v}]' <<<"$merge")"
+              for a in amd64 arm64; do
+                runner=ubuntu-24.04; [ "$a" = arm64 ] && runner=ubuntu-24.04-arm
+                build="$(jq -c --arg r "$r" --arg v "$v" --arg a "$a" --arg n "$runner" --arg e "${EXTRA[$r]}" \
+                  '. + [{ubuntu: $r, pg: $v, arch: $a, runner: $n, extra: $e}]' <<<"$build")"
+              done
+            done
+          done
+
+          push=false; [ "$IN_PUSH" = true ] && push=true
+
+          {
+            echo "build={\"include\":$build}"
+            echo "merge={\"include\":$merge}"
+            echo "push=$push"
+            echo "date=$(date -u +%Y%m%d)"
+            # Registry of IMAGE: its first component when it has a dot, a colon or is localhost
+            first="${IMAGE%%/*}"
+            registry=docker.io
+            if [ "$first" != "$IMAGE" ] && { [[ "$first" == *.* || "$first" == *:* ]] || [ "$first" = localhost ]; }; then
+              registry="$first"
+            fi
+            echo "registry=$registry"
+            # Docker Hub repository (namespace/name), for the description job
+            if [ "$registry" = docker.io ]; then
+              repo="${IMAGE#docker.io/}"; [[ "$repo" == */* ]] || repo="library/$repo"
+              echo "hub_repository=$repo"
+            fi
+          } >> "$GITHUB_OUTPUT"
+          echo "push=$push"; echo "build: $build"
+
+  build:
+    name: Ubuntu ${{ matrix.ubuntu }}.04 / pg${{ matrix.pg }} / ${{ matrix.arch }}
+    needs: setup
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.setup.outputs.build) }}
+    env:
+      PUSH: ${{ needs.setup.outputs.push }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to the registry
+        if: env.PUSH == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ needs.setup.outputs.registry }}
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      # "release" first: "devel" is built on top of the same "runtime" stage and reuses it from the
+      # local builder cache of this job. Each run starts from a fresh runner and pulls the current ubuntu
+      # image, so it always gets the latest Ubuntu and PGDG updates.
+      - name: Build release
+        id: release
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ env.CONTEXT }}
+          target: release
+          platforms: linux/${{ matrix.arch }}
+          pull: true
+          provenance: false
+          build-args: |
+            UBUNTU_RELEASE=${{ matrix.ubuntu }}
+            EXTRA_BUILD_PACKAGES=${{ matrix.extra }}
+            POSTGRESQL_CLIENT_VERSION=${{ matrix.pg }}
+          labels: |
+            org.opencontainers.image.title=geonode-base
+            org.opencontainers.image.description=GeoNode base image (multi-stage), Ubuntu ${{ matrix.ubuntu }}.04, PostgreSQL client ${{ matrix.pg }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          outputs: ${{ env.PUSH == 'true' && format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', env.IMAGE) || 'type=cacheonly' }}
+
+      - name: Build devel
+        id: devel
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ env.CONTEXT }}
+          target: devel
+          platforms: linux/${{ matrix.arch }}
+          provenance: false
+          build-args: |
+            UBUNTU_RELEASE=${{ matrix.ubuntu }}
+            EXTRA_BUILD_PACKAGES=${{ matrix.extra }}
+            POSTGRESQL_CLIENT_VERSION=${{ matrix.pg }}
+          labels: |
+            org.opencontainers.image.title=geonode-base
+            org.opencontainers.image.description=GeoNode base image (multi-stage), Ubuntu ${{ matrix.ubuntu }}.04, PostgreSQL client ${{ matrix.pg }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          outputs: ${{ env.PUSH == 'true' && format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', env.IMAGE) || 'type=cacheonly' }}
+
+      - name: Smoke test the pushed images
+        if: env.PUSH == 'true'
+        env:
+          RELEASE_DIGEST: ${{ steps.release.outputs.digest }}
+          DEVEL_DIGEST: ${{ steps.devel.outputs.digest }}
+        run: |
+          set -euo pipefail
+          for d in "$RELEASE_DIGEST" "$DEVEL_DIGEST"; do
+            docker run --rm "$IMAGE@$d" geonode-base-smoke-test
+            docker run --rm "$IMAGE@$d" cat /etc/geonode-base/build-info
+          done
+
+      - name: Export digests
+        if: env.PUSH == 'true'
+        env:
+          RELEASE_DIGEST: ${{ steps.release.outputs.digest }}
+          DEVEL_DIGEST: ${{ steps.devel.outputs.digest }}
+        run: |
+          mkdir -p digests/release digests/devel
+          touch "digests/release/${RELEASE_DIGEST#sha256:}" "digests/devel/${DEVEL_DIGEST#sha256:}"
+
+      - name: Upload digests
+        if: env.PUSH == 'true'
+        uses: actions/upload-artifact@v6
+        with:
+          name: digests-u${{ matrix.ubuntu }}-pg${{ matrix.pg }}-${{ matrix.arch }}
+          path: digests/
+          if-no-files-found: error
+          retention-days: 1
+
+  merge:
+    name: Publish ubuntu-${{ matrix.ubuntu }}.04-pg${{ matrix.pg }}
+    needs: [setup, build]
+    if: needs.setup.outputs.push == 'true'
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.setup.outputs.merge) }}
+    steps:
+      - name: Download digests
+        uses: actions/download-artifact@v6
+        with:
+          pattern: digests-u${{ matrix.ubuntu }}-pg${{ matrix.pg }}-*
+          path: digests
+          merge-multiple: true
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to the registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ needs.setup.outputs.registry }}
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Create the manifest lists
+        env:
+          BASE_TAG: ubuntu-${{ matrix.ubuntu }}.04-pg${{ matrix.pg }}
+          DATE: ${{ needs.setup.outputs.date }}
+          SOURCE: ${{ github.server_url }}/${{ github.repository }}
+          REVISION: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          for target in release devel; do
+            suffix=""; [ "$target" = devel ] && suffix="-devel"
+            digests=()
+            for f in digests/$target/*; do digests+=("$IMAGE@sha256:$(basename "$f")"); done
+            if [ "${#digests[@]}" -ne 2 ]; then
+              echo "::error::$target: expected 2 digests (amd64, arm64), found ${#digests[@]}"; exit 1
+            fi
+            docker buildx imagetools create \
+              --annotation "index:org.opencontainers.image.source=$SOURCE" \
+              --annotation "index:org.opencontainers.image.revision=$REVISION" \
+              -t "$IMAGE:$BASE_TAG$suffix" \
+              -t "$IMAGE:$BASE_TAG$suffix-$DATE" \
+              "${digests[@]}"
+            docker buildx imagetools inspect "$IMAGE:$BASE_TAG$suffix"
+          done
+
+  description:
+    name: Docker Hub description
+    needs: [setup, merge]
+    if: needs.setup.outputs.push == 'true' && needs.setup.outputs.registry == 'docker.io'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Update the repository overview from DOCKERHUB.md
+        uses: peter-evans/dockerhub-description@v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+          repository: ${{ needs.setup.outputs.hub_repository }}
+          readme-filepath: ${{ env.CONTEXT }}/DOCKERHUB.md
+          short-description: "GeoNode base images (multi-stage, Ubuntu LTS), amd64 + arm64, one tag per PostgreSQL client"
+          enable-url-completion: true
