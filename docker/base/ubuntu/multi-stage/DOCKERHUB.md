@@ -13,40 +13,57 @@ They are a drop-in alternative to `geonode/geonode-base`: same paths (`/usr/src/
 
 ## Tags
 
-| Tag | Ubuntu | Python | GDAL | For GeoNode | PostgreSQL client |
-|---|---|---|---|---|---|
-| `ubuntu-26.04-pg18` | 26.04 | 3.14 | 3.12.2 | master | 18 |
-| `ubuntu-26.04-pg18-devel` | 26.04 | 3.14 | 3.12.2 | master | 18 |
-| `ubuntu-24.04-pg15` | 24.04 | 3.12 | 3.8.4 | 5.0.x | 15 |
-| `ubuntu-24.04-pg15-devel` | 24.04 | 3.12 | 3.8.4 | 5.0.x | 15 |
+| Ubuntu | Python | GDAL | For GeoNode | PostgreSQL clients |
+|---|---|---|---|---|
+| 26.04 | 3.14 | 3.12.2 | master | 15, 16, 17, 18, 19 |
+| 24.04 | 3.12 | 3.8.4 | 5.0.x | 15, 16, 17, 18, 19 |
 
-Every tag is a multi-arch manifest list (amd64 + arm64); `docker pull` picks the architecture of the host.
-All four were published on 23 November 2026, and every image passed the smoke test on both architectures.
-`libpq5` 19.0 comes from PGDG on every tag (see "PostgreSQL client" below); `pg_dump` is 18.6 on the 26.04
-tags and 15.20 on the 24.04 tags.
+Each Ubuntu release and PostgreSQL client has four tags:
 
-- **`ubuntu-<release>-pg<client>`** (`release`): for production.
-- **`…-devel`**: the same image plus the compilers and `-dev` packages, for projects that must compile
+| Tag | Target | Updated |
+|---|---|---|
+| `ubuntu-<ubuntu>-pg<NN>` | `release` | at every publish |
+| `ubuntu-<ubuntu>-pg<NN>-devel` | `devel` | at every publish |
+| `ubuntu-<ubuntu>-pg<NN>-<YYYYMMDD>` | `release` | never: the build of that day |
+| `ubuntu-<ubuntu>-pg<NN>-devel-<YYYYMMDD>` | `devel` | never: the build of that day |
+
+For example `ubuntu-24.04-pg15`, `ubuntu-26.04-pg17-devel` or `ubuntu-26.04-pg18-<YYYYMMDD>` (the dates are
+listed in the Tags tab). Pin a dated tag for reproducible builds, and use the undated one to get the latest
+Ubuntu and PGDG security updates.
+
+- **`release`**: for production.
+- **`devel`**: the same image plus the compilers and `-dev` packages, for projects that must compile
   Python packages without a wheel (for example `python-ldap`). Do not use it in production.
 
-The tag scheme is `ubuntu-<ubuntu tag>-pg<PostgreSQL client major>`, because each Ubuntu release pairs with one
-GeoNode line (the GDAL bindings pinned by GeoNode must match the system `libgdal`), and GeoNode backup and
-restore (`geonode.br`) needs a `pg_dump`/`pg_restore` of the **same major version as the database**.
+Every tag is a multi-arch manifest list (amd64 + arm64); `docker pull` picks the architecture of the host.
+Each architecture is built natively, and every image passes the smoke test at the end of its build and
+again after it is pushed.
+
+### Which tag?
+
+- **Ubuntu release**: it follows the GeoNode line, because the GDAL bindings pinned by GeoNode must match
+  the system `libgdal`: 24.04 for GeoNode 5.0.x, 26.04 for GeoNode master.
+- **PostgreSQL client**: the **same major version as your database**. GeoNode backup and restore
+  (`geonode.br`) uses the `pg_dump` and `pg_restore` of the image; `pg_dump` refuses to dump a newer server,
+  and a dump made by a newer `pg_dump` may not restore into an older one. The GeoNode compose files use
+  PostgreSQL 15 (`geonode/postgis:15-3.5`), so `pg15` is the one for a default stack.
 
 ## Usage
 
 ```dockerfile
-# GeoNode 5.0.x
+# GeoNode 5.0.x, PostgreSQL 15
 FROM ndscprm/geonode-base:ubuntu-24.04-pg15
 
-# GeoNode master
-FROM ndscprm/geonode-base:ubuntu-26.04-pg18
+# GeoNode master, PostgreSQL 17, a fixed build (a date from the Tags tab)
+FROM ndscprm/geonode-base:ubuntu-26.04-pg17-<YYYYMMDD>
 ```
 
 Check an image (also works in derived images):
 
 ```bash
 docker run --rm ndscprm/geonode-base:ubuntu-26.04-pg18 geonode-base-smoke-test
+# Ubuntu release, ubuntu image tag and PostgreSQL client of the build
+docker run --rm ndscprm/geonode-base:ubuntu-26.04-pg18 cat /etc/geonode-base/build-info
 ```
 
 ## What is inside
@@ -72,13 +89,14 @@ PGDG, which ships the `libpq` of the latest stable PostgreSQL. The soname is sti
 "libpq5 is compatible with older versions"
 ([PGDG FAQ](https://wiki.postgresql.org/wiki/Apt/FAQ)).
 
-Need another client version? Build the image yourself with `--build-arg POSTGRESQL_CLIENT_VERSION=<NN>`
+Need a client older than 15? Build the image yourself with `--build-arg POSTGRESQL_CLIENT_VERSION=<NN>`
 (see the source link above).
 
 ## Size and vulnerabilities
 
 Compared with `geonode/geonode-base:latest-ubuntu-24.04` / `latest-ubuntu-26.04` (amd64 only). Trivy 0.76.2,
-OS and language packages, each CVE counted once at its highest severity.
+OS and language packages, each CVE counted once at its highest severity. The other PostgreSQL clients
+change only the `postgresql-client-<NN>` package.
 
 | | Official 24.04 | `ubuntu-24.04-pg15` | Official 26.04 | `ubuntu-26.04-pg18` |
 |---|---|---|---|---|
@@ -93,11 +111,11 @@ packages.
 
 ## Tested with
 
-The GeoNode CI test groups were run on GeoNode images built on top of these bases (arm64):
+The GeoNode CI test groups were run on GeoNode images built on top of these bases, on amd64 and arm64:
 
-- GeoNode 5.0.x on `ubuntu-24.04-pg15`: 1,527 tests, all 7 groups passed;
-- GeoNode master on `ubuntu-26.04-pg18`: 2,046 tests, all groups passed except one environment-related
-  error (`test_map_default_thumb`).
+- GeoNode 5.0.x on `ubuntu-24.04-pg15`: 1,527 tests, all 7 groups passed on both architectures;
+- GeoNode master on `ubuntu-26.04-pg18`: 2,046 tests, all 7 groups passed on amd64; on arm64, one
+  environment-related error (`test_map_default_thumb`).
 
 ## Build arguments
 
